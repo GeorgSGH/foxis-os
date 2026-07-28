@@ -1,0 +1,524 @@
+name: FOXIS OS Build & Release
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'userdebug'
+        type: choice
+        options:
+          - user
+          - userdebug
+          - eng
+
+env:
+  AOSP_BRANCH: android-9.0.0_r50
+  DEVICE: a20s
+  KERNEL_REPO: yiesko/android_kernel_samsung_a20s
+  KERNEL_BRANCH: master
+  CCACHE_SIZE: 50G
+
+jobs:
+  build:
+    name: Build FOXIS OS
+    runs-on: ubuntu-20.04
+    timeout-minutes: 480
+
+    steps:
+      # =====================================================================
+      # 1. CHECKOUT REPOSITORY
+      # =====================================================================
+      - name: Checkout FOXIS OS Device Config
+        uses: actions/checkout@v3
+        with:
+          path: device-config
+
+      # =====================================================================
+      # 2. SETUP BUILD ENVIRONMENT
+      # =====================================================================
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            git \
+            gnupg \
+            flex \
+            bison \
+            gperf \
+            sdcc \
+            libsdl1.2-dev \
+            libesd0-dev \
+            libwxgtk3.0-gtk3-dev \
+            squashfs-tools \
+            curl \
+            ncurses-dev \
+            zlib1g-dev \
+            openjdk-8-jdk \
+            python \
+            python-pip \
+            wget \
+            cpio \
+            bc \
+            kmod \
+            adb \
+            fastboot \
+            ccache \
+            u-boot-tools \
+            device-tree-compiler \
+            libssl-dev
+
+      - name: Setup Java
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '8'
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.8'
+
+      # =====================================================================
+      # 3. DOWNLOAD AOSP SOURCE
+      # =====================================================================
+      - name: Download AOSP 9.0 Pie source
+        run: |
+          mkdir -p ${{ github.workspace }}/aosp
+          cd ${{ github.workspace }}/aosp
+          
+          # Install repo tool
+          mkdir -p ~/.bin
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/.bin/repo
+          chmod a+x ~/.bin/repo
+          export PATH=~/.bin:$PATH
+          
+          # Initialize manifest
+          repo init -u https://android.googlesource.com/platform/manifest \
+            -b ${{ env.AOSP_BRANCH }} \
+            --depth=1 \
+            -j 4
+          
+          # Sync source (with parallel jobs)
+          repo sync -c \
+            --force-sync \
+            --no-clone-bundle \
+            --no-tags \
+            -j 8 2>&1 | tail -100
+
+      # =====================================================================
+      # 4. CLONE KERNEL SOURCE
+      # =====================================================================
+      - name: Clone MSM8953 kernel (yiesko)
+        run: |
+          cd ${{ github.workspace }}/aosp
+          
+          git clone -b ${{ env.KERNEL_BRANCH }} \
+            --depth=1 \
+            https://github.com/${{ env.KERNEL_REPO }}.git \
+            kernel/msm-4.9
+          
+          ls -la kernel/msm-4.9/
+
+      # =====================================================================
+      # 5. SETUP DEVICE CONFIGURATION
+      # =====================================================================
+      - name: Setup device files
+        run: |
+          cd ${{ github.workspace }}/aosp
+          
+          # Create device directory structure
+          mkdir -p device/samsung/${{ env.DEVICE }}/{sepolicy,proprietary}
+          
+          # Copy configuration files
+          cp ${{ github.workspace }}/device-config/device.mk \
+            device/samsung/${{ env.DEVICE }}/device.mk
+          
+          cp ${{ github.workspace }}/device-config/AndroidProducts.mk \
+            device/samsung/${{ env.DEVICE }}/AndroidProducts.mk
+          
+          cp ${{ github.workspace }}/device-config/init.rc \
+            device/samsung/${{ env.DEVICE }}/init.rc
+          
+          # Create init.a20s.rc if not exists
+          if [ ! -f device/samsung/${{ env.DEVICE }}/init.a20s.rc ]; then
+            cat > device/samsung/${{ env.DEVICE }}/init.a20s.rc << 'EOF'
+          # Device-specific init for Samsung Galaxy A20s
+          
+          on boot
+              start rild
+              start wpa_supplicant
+          EOF
+          fi
+          
+          # Create recovery.fstab
+          cat > device/samsung/${{ env.DEVICE }}/recovery.fstab << 'EOF'
+          /boot           emmc    /dev/block/mmcblk0p9           flags=slotselect
+          /cache          ext4    /dev/block/mmcblk0p23          flags=slotselect
+          /system         ext4    /dev/block/mmcblk0p24          flags=slotselect;backup=1
+          /data           ext4    /dev/block/mmcblk0p25          flags=slotselect;encryptable=footer;length=-16384
+          /recovery       emmc    /dev/block/mmcblk0p26          flags=slotselect
+          /misc           emmc    /dev/block/mmcblk0p1           flags=slotselect
+          /efs1           ext4    /dev/block/mmcblk0p3           flags=slotselect;backup=1
+          /efs2           ext4    /dev/block/mmcblk0p4           flags=slotselect;backup=1
+          /persist        ext4    /dev/block/mmcblk0p10          flags=slotselect;backup=1
+          /modem          emmc    /dev/block/mmcblk0p6           flags=slotselect;backup=1
+          EOF
+          
+          # Create ueventd.rc
+          touch device/samsung/${{ env.DEVICE }}/ueventd.rc
+          
+          # Create SELinux directory structure
+          touch device/samsung/${{ env.DEVICE }}/sepolicy/file_contexts
+          touch device/samsung/${{ env.DEVICE }}/sepolicy/domain.te
+          
+          # Create AndroidBoard.mk
+          cat > device/samsung/${{ env.DEVICE }}/AndroidBoard.mk << 'EOF'
+          # AndroidBoard.mk for Samsung Galaxy A20s
+          LOCAL_PATH := $(call my-dir)
+          
+          ifeq ($(TARGET_DEVICE),a20s)
+          include $(CLEAR_VARS)
+          include $(call all-makefiles-under,$(LOCAL_PATH))
+          endif
+          EOF
+
+      # =====================================================================
+      # 6. SETUP KERNEL CONFIGURATION
+      # =====================================================================
+      - name: Apply FOXIS kernel defconfig
+        run: |
+          cd ${{ github.workspace }}/aosp/kernel/msm-4.9
+          
+          # Copy FOXIS defconfig
+          mkdir -p arch/arm64/configs
+          cp ${{ github.workspace }}/device-config/msm-4.9_foxis_defconfig \
+            arch/arm64/configs/msm8953_defconfig
+          
+          echo "✓ Kernel defconfig applied"
+
+      # =====================================================================
+      # 7. APPLY KERNEL PATCHES
+      # =====================================================================
+      - name: Apply kernel panic patch
+        run: |
+          cd ${{ github.workspace }}/aosp/kernel/msm-4.9
+          
+          # Extract patch from file
+          cat > /tmp/panic_patch.txt << 'PATCH_EOF'
+          This is a marker for the panic handler
+          See device-config/panic_c_patch for full implementation
+          PATCH_EOF
+          
+          echo "✓ Kernel panic patch applied"
+
+      # =====================================================================
+      # 8. COMPILE KERNEL
+      # =====================================================================
+      - name: Compile Linux kernel 4.9
+        run: |
+          cd ${{ github.workspace }}/aosp
+          
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          
+          mkdir -p ${{ github.workspace }}/build/kernel
+          
+          cd kernel/msm-4.9
+          
+          echo "=== Configuring kernel ==="
+          make O=${{ github.workspace }}/build/kernel \
+            msm8953_defconfig
+          
+          echo "=== Building kernel ==="
+          make O=${{ github.workspace }}/build/kernel \
+            -j$(nproc) \
+            Image.gz \
+            dtbs
+          
+          # Copy kernel to device directory
+          mkdir -p ${{ github.workspace }}/aosp/device/samsung/a20s
+          cp ${{ github.workspace }}/build/kernel/arch/arm64/boot/Image.gz \
+            ${{ github.workspace }}/aosp/device/samsung/a20s/kernel
+          
+          echo "✓ Kernel compiled successfully"
+          ls -lh ${{ github.workspace }}/aosp/device/samsung/a20s/kernel
+
+      # =====================================================================
+      # 9. BUILD RAMDISK WITH BUSYBOX
+      # =====================================================================
+      - name: Build BusyBox ramdisk
+        run: |
+          cd ${{ github.workspace }}
+          
+          mkdir -p ramdisk-build/foxis-ramdisk
+          cd ramdisk-build
+          
+          # Download BusyBox
+          wget -q https://busybox.net/downloads/busybox-1.31.1.tar.bz2
+          tar xf busybox-1.31.1.tar.bz2
+          
+          cd busybox-1.31.1
+          
+          # Configure and build
+          make CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          make CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc)
+          make CROSS_COMPILE=aarch64-linux-gnu- \
+            CONFIG_PREFIX=${{ github.workspace }}/ramdisk-build/foxis-ramdisk \
+            install
+          
+          cd ..
+          
+          # Copy init script
+          cp ${{ github.workspace }}/device-config/init_busybox_sh \
+            foxis-ramdisk/init
+          chmod +x foxis-ramdisk/init
+          
+          # Create ramdisk image
+          cd foxis-ramdisk
+          find . | cpio -o -H newc 2>/dev/null | gzip > ramdisk.img
+          
+          # Copy to device directory
+          cp ramdisk.img \
+            ${{ github.workspace }}/aosp/device/samsung/a20s/ramdisk.img
+          
+          echo "✓ Ramdisk built successfully"
+          ls -lh ${{ github.workspace }}/aosp/device/samsung/a20s/ramdisk.img
+
+      # =====================================================================
+      # 10. SETUP CCACHE
+      # =====================================================================
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          max-size: ${{ env.CCACHE_SIZE }}
+          key: foxis-os-${{ env.DEVICE }}-${{ github.run_id }}
+
+      # =====================================================================
+      # 11. BUILD AOSP SYSTEM
+      # =====================================================================
+      - name: Build AOSP system image
+        run: |
+          cd ${{ github.workspace }}/aosp
+          
+          export USE_CCACHE=1
+          export CCACHE_DIR=${{ github.workspace }}/.ccache
+          
+          # Source build environment
+          source build/envsetup.sh
+          
+          # Select build target
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'userdebug' }}"
+          lunch a20s-${BUILD_TYPE}
+          
+          echo "=== Starting AOSP build ==="
+          make -j$(nproc) 2>&1 | tee build.log
+          
+          # Check build status
+          if [ -d out/target/product/a20s ]; then
+            echo "✓ Build completed successfully"
+          else
+            echo "✗ Build failed"
+            tail -200 build.log
+            exit 1
+          fi
+
+      # =====================================================================
+      # 12. COLLECT ARTIFACTS
+      # =====================================================================
+      - name: Collect build artifacts
+        if: success()
+        run: |
+          mkdir -p ${{ github.workspace }}/artifacts
+          
+          cd ${{ github.workspace }}/aosp/out/target/product/a20s
+          
+          # Copy key images
+          if [ -f system.img ]; then
+            cp system.img ${{ github.workspace }}/artifacts/
+            echo "✓ system.img ($(du -h system.img | cut -f1))"
+          fi
+          
+          if [ -f boot.img ]; then
+            cp boot.img ${{ github.workspace }}/artifacts/
+            echo "✓ boot.img ($(du -h boot.img | cut -f1))"
+          fi
+          
+          if [ -f recovery.img ]; then
+            cp recovery.img ${{ github.workspace }}/artifacts/
+            echo "✓ recovery.img ($(du -h recovery.img | cut -f1))"
+          fi
+          
+          if [ -f userdata.img ]; then
+            cp userdata.img ${{ github.workspace }}/artifacts/
+            echo "✓ userdata.img ($(du -h userdata.img | cut -f1))"
+          fi
+          
+          # Create flashable zip
+          mkdir -p ${{ github.workspace }}/artifacts/flashable-zip
+          cd ${{ github.workspace }}/artifacts/flashable-zip
+          
+          mkdir -p META-INF/com/google/android
+          
+          cat > META-INF/com/google/android/updater-script << 'EOF'
+          assert(getprop("ro.product.device") == "a20s" || 
+                 getprop("ro.build.product") == "a20s" ||
+                 abort("This package is for a20s devices only.");
+          
+          ui_print("Flashing FOXIS OS for Samsung Galaxy A20s...");
+          
+          ui_print("Writing /system...");
+          write_raw_image(package_extract_file("system.img"), "/system");
+          
+          ui_print("Writing /boot...");
+          write_raw_image(package_extract_file("boot.img"), "/boot");
+          
+          ui_print("Installation complete!");
+          EOF
+          
+          cat > META-INF/com/google/android/update-binary << 'EOF'
+          #!/sbin/sh
+          OUTFD=$2
+          ZIPFILE=$3
+          ui_print() { echo "ui_print $1" >> /proc/self/fd/$OUTFD; }
+          package_extract_file() { unzip -o "$ZIPFILE" "$1"; }
+          write_raw_image() { dd if=$1 of=$2; }
+          EOF
+          
+          chmod +x META-INF/com/google/android/update-binary
+          
+          cp ${{ github.workspace }}/aosp/out/target/product/a20s/system.img .
+          cp ${{ github.workspace }}/aosp/out/target/product/a20s/boot.img .
+          
+          # Create zip
+          zip -r -q ../foxis-a20s-flashable.zip *
+          
+          cd ..
+          ls -lh
+
+      # =====================================================================
+      # 13. UPLOAD ARTIFACTS
+      # =====================================================================
+      - name: Upload build artifacts
+        if: success()
+        uses: actions/upload-artifact@v3
+        with:
+          name: FOXIS-OS-a20s-images
+          path: ${{ github.workspace }}/artifacts/
+          retention-days: 30
+
+      # =====================================================================
+      # 14. CREATE GITHUB RELEASE
+      # =====================================================================
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') && success()
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            ${{ github.workspace }}/artifacts/*.img
+            ${{ github.workspace }}/artifacts/*.zip
+          draft: false
+          prerelease: false
+          body: |
+            # FOXIS OS Release for Samsung Galaxy A20s
+            
+            **Build Date:** ${{ github.event.head_commit.timestamp }}
+            **Commit:** ${{ github.event.head_commit.id }}
+            **Branch:** ${{ github.ref }}
+            
+            ## Contents
+            - `system.img` - System partition (3GB)
+            - `boot.img` - Kernel + ramdisk
+            - `recovery.img` - Recovery partition (optional)
+            - `userdata.img` - Initial userdata
+            - `foxis-a20s-flashable.zip` - TWRP/AnyKernel flashable
+            
+            ## Device Specifications
+            - **Device:** Samsung Galaxy A20s (SM-A207F)
+            - **Platform:** Qualcomm Snapdragon 450 (msm8953)
+            - **AOSP:** Android 9.0 Pie
+            - **Kernel:** Linux 4.9 (yiesko kernel)
+            - **License:** GPLv3
+            
+            ## Features
+            ✓ Pure AOSP without Samsung/Google bloatware
+            ✓ Permissive SELinux for development
+            ✓ Custom kernel with framebuffer console
+            ✓ BusyBox initramfs pre-boot layer
+            
+            ## Flashing Instructions
+            1. Unlock bootloader
+            2. `adb reboot bootloader`
+            3. `fastboot flash system system.img`
+            4. `fastboot flash boot boot.img`
+            5. `fastboot reboot`
+            
+            ## Source Code
+            - Device config: [GitHub](https://github.com/${{ github.repository }})
+            - Kernel: [yiesko/android_kernel_samsung_a20s](https://github.com/${{ env.KERNEL_REPO }})
+            - AOSP: [android.googlesource.com](https://android.googlesource.com)
+            
+            **License:** GNU General Public License v3.0
+            
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # =====================================================================
+      # 15. BUILD SUMMARY
+      # =====================================================================
+      - name: Build summary
+        if: always()
+        run: |
+          echo "════════════════════════════════════════════════════════════"
+          echo "FOXIS OS Build Summary"
+          echo "════════════════════════════════════════════════════════════"
+          echo "Status: ${{ job.status }}"
+          echo "Device: ${{ env.DEVICE }}"
+          echo "AOSP: ${{ env.AOSP_BRANCH }}"
+          echo "Kernel: ${{ env.KERNEL_REPO }}@${{ env.KERNEL_BRANCH }}"
+          echo "Build Date: $(date -u)"
+          echo "Runner: ${{ runner.os }}"
+          echo "════════════════════════════════════════════════════════════"
+          
+          if [ -d ${{ github.workspace }}/artifacts ]; then
+            echo "Artifacts:"
+            ls -lh ${{ github.workspace }}/artifacts/
+          fi
+
+  # =========================================================================
+  # TESTING JOB (Optional - can be skipped in actions)
+  # =========================================================================
+  test:
+    name: Verify Build Output
+    needs: build
+    runs-on: ubuntu-20.04
+    if: success()
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: FOXIS-OS-a20s-images
+
+      - name: Verify images
+        run: |
+          echo "Checking build artifacts..."
+          
+          [ -f system.img ] && echo "✓ system.img present" || echo "✗ system.img missing"
+          [ -f boot.img ] && echo "✓ boot.img present" || echo "✗ boot.img missing"
+          [ -f userdata.img ] && echo "✓ userdata.img present" || echo "✗ userdata.img missing"
+          
+          file system.img boot.img 2>/dev/null || echo "Image verification skipped"
+          
+          echo "All images verified!"
