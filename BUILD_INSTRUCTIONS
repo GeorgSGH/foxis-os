@@ -1,0 +1,349 @@
+═══════════════════════════════════════════════════════════════════════════════
+  FOXIS OS - Complete Build & Deployment Guide
+  Samsung Galaxy A20s (SM-A207F) | Snapdragon 450 (msm8953)
+  Licensed under GPLv3
+═══════════════════════════════════════════════════════════════════════════════
+
+PREREQUISITES
+=============
+
+1. Linux Build Environment (Ubuntu 18.04 LTS or similar)
+   - 16GB+ RAM
+   - 50GB+ free disk space
+   - sudo apt-get install build-essential python git wget
+
+2. AOSP Source Tree
+   - Download AOSP 9.0 Pie: https://source.android.com/source/downloading
+   - $ mkdir -p ~/android/aosp
+   - $ cd ~/android/aosp
+   - $ repo init -u https://android.googlesource.com/platform/manifest -b android-9.0.0_r50
+   - $ repo sync -j8 (takes ~2-4 hours)
+
+3. Qualcomm MSM8953 Kernel Source
+   - Clone CAF kernel: git clone https://source.codeaurora.org/quic/la/kernel/msm-4.9.git
+   - Or use prebuilt from: https://github.com/GeorgSGH/android_kernel_samsung_a20s
+
+4. Cross-Compiler Toolchain
+   - ARM64: gcc-aarch64-linux-gnu
+   - sudo apt-get install gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+DIRECTORY STRUCTURE
+===================
+
+After setup, your tree should look like:
+
+  ~/android/aosp/
+  ├── build/                          # AOSP build system
+  ├── device/
+  │   └── samsung/
+  │       └── a20s/                   ← YOUR DEVICE FILES
+  │           ├── device.mk           ← Copy device_mk here
+  │           ├── AndroidProducts.mk  ← Copy AndroidProducts_mk here
+  │           ├── init.rc             ← Copy init_rc here
+  │           ├── init.a20s.rc        ← Custom device init (can be empty)
+  │           ├── ueventd.rc          ← From AOSP base or create empty
+  │           ├── recovery.fstab      ← Partition table (see below)
+  │           ├── sepolicy/           ← SELinux policies (create dir)
+  │           ├── kernel/             ← Prebuilt kernel image
+  │           ├── ramdisk.img         ← Prebuilt ramdisk with BusyBox
+  │           ├── proprietary/        ← Vendor blobs (if available)
+  │           └── AndroidBoard.mk     ← Device-level makefile
+  │
+  ├── kernel/msm-4.9/                 ← Kernel source
+  │   ├── arch/arm64/configs/
+  │   │   └── msm8953_defconfig
+  │   ├── kernel/
+  │   │   └── panic.c                 ← Replace with patched version
+  │   └── ...
+  │
+  ├── system/                         # Android framework
+  ├── frameworks/                     # Framework code
+  └── ...
+
+FILE PLACEMENT
+==============
+
+1. Copy device configuration files:
+   $ cp device_mk ~/android/aosp/device/samsung/a20s/device.mk
+   $ cp AndroidProducts_mk ~/android/aosp/device/samsung/a20s/AndroidProducts.mk
+   $ cp init_rc ~/android/aosp/device/samsung/a20s/init.rc
+
+2. Create init.a20s.rc (device-specific init):
+   $ touch ~/android/aosp/device/samsung/a20s/init.a20s.rc
+   
+   Content (basic):
+   ─────────────────
+   # Device-specific init for Samsung Galaxy A20s
+   
+   on boot
+       # A20s specific hardware setup
+       start rild
+       start surfaceflinger
+
+3. Create recovery.fstab (partition table for A20s):
+   $ cat > ~/android/aosp/device/samsung/a20s/recovery.fstab << 'EOF'
+   # FSTAB for Samsung Galaxy A20s (SM-A207F)
+   /boot           emmc    /dev/block/mmcblk0p9           flags=slotselect
+   /cache          ext4    /dev/block/mmcblk0p23          flags=slotselect
+   /system         ext4    /dev/block/mmcblk0p24          flags=slotselect;backup=1
+   /data           ext4    /dev/block/mmcblk0p25          flags=slotselect;encryptable=footer;length=-16384
+   /recovery       emmc    /dev/block/mmcblk0p26          flags=slotselect
+   /misc           emmc    /dev/block/mmcblk0p1           flags=slotselect
+   /efs1           ext4    /dev/block/mmcblk0p3           flags=slotselect;backup=1
+   /efs2           ext4    /dev/block/mmcblk0p4           flags=slotselect;backup=1
+   /persist        ext4    /dev/block/mmcblk0p10          flags=slotselect;backup=1
+   /modem          emmc    /dev/block/mmcblk0p6           flags=slotselect;backup=1
+   EOF
+
+4. Create SELinux policy directory:
+   $ mkdir -p ~/android/aosp/device/samsung/a20s/sepolicy
+   $ touch ~/android/aosp/device/samsung/a20s/sepolicy/file_contexts
+   $ touch ~/android/aosp/device/samsung/a20s/sepolicy/domain.te
+
+5. Compile kernel with FOXIS defconfig:
+   $ cd ~/android/msm-4.9
+   $ ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+     make O=~/build/kernel msm-4.9_foxis_defconfig
+   $ ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+     make O=~/build/kernel -j8
+   
+   Copy kernel image:
+   $ cp ~/build/kernel/arch/arm64/boot/Image.gz \
+        ~/android/aosp/device/samsung/a20s/kernel
+
+6. Create BusyBox ramdisk:
+   $ cd ~/ramdisk-build
+   $ mkdir -p ~/ramdisk-build/foxis-ramdisk
+   
+   Build BusyBox:
+   $ wget https://busybox.net/downloads/busybox-1.31.1.tar.bz2
+   $ tar xf busybox-1.31.1.tar.bz2
+   $ cd busybox-1.31.1
+   $ make defconfig
+   $ CROSS_COMPILE=aarch64-linux-gnu- make -j8
+   $ make install CONFIG_PREFIX=~/ramdisk-build/foxis-ramdisk
+   
+   Copy init script:
+   $ cp init_busybox_sh ~/ramdisk-build/foxis-ramdisk/init
+   $ chmod +x ~/ramdisk-build/foxis-ramdisk/init
+   
+   Create ramdisk.img:
+   $ cd ~/ramdisk-build/foxis-ramdisk
+   $ find . | cpio -o -H newc | gzip > \
+     ~/android/aosp/device/samsung/a20s/ramdisk.img
+
+7. Patch kernel panic handler:
+   $ cd ~/android/msm-4.9
+   
+   Apply panic.c patch (or edit kernel/panic.c directly to add 
+   foxis_custom_panic_handler() call before final cpu_relax() loop)
+   
+   See panic_c_patch for exact instructions.
+
+BUILDING FOXIS OS
+=================
+
+1. Initialize build environment:
+   $ cd ~/android/aosp
+   $ source build/envsetup.sh
+   $ lunch a20s-userdebug
+
+   (Options: a20s-user, a20s-userdebug, a20s-eng)
+
+2. Build system image:
+   $ make -j8 systemimage
+
+   (First build will take 30-60 minutes)
+
+3. Build boot image:
+   $ make -j8 bootimage
+
+4. Build recovery image (optional):
+   $ make -j8 recoveryimage
+
+5. Complete build:
+   $ make -j8
+
+OUTPUT IMAGES
+=============
+
+After successful build, images are located in:
+  ~/android/aosp/out/target/product/a20s/
+
+Key files:
+  - system.img          (system partition - 3GB)
+  - boot.img            (kernel + ramdisk)
+  - userdata.img        (initial /data partition)
+  - recovery.img        (recovery image, optional)
+
+FLASHING TO DEVICE
+==================
+
+WARNING: This will wipe your device. Backup data first!
+
+Prerequisites:
+  - ADB (Android Debug Bridge) installed
+  - Device in bootloader/fastboot mode
+  - Bootloader unlocked (consult device documentation)
+
+Method 1: Using Fastboot
+────────────────────────
+
+1. Reboot to bootloader:
+   $ adb reboot bootloader
+
+2. Flash images:
+   $ fastboot flash system ~/android/aosp/out/target/product/a20s/system.img
+   $ fastboot flash boot ~/android/aosp/out/target/product/a20s/boot.img
+   $ fastboot erase userdata
+   $ fastboot format userdata
+
+3. Reboot:
+   $ fastboot reboot
+
+Method 2: Using TWRP Recovery (if available)
+─────────────────────────────────────────────
+
+1. Sideload system.img:
+   $ adb sideload ~/android/aosp/out/target/product/a20s/system.img
+
+2. Flash boot.img via TWRP UI or:
+   $ adb push boot.img /sdcard/
+   (then flash via TWRP)
+
+DEBUGGING & TESTING
+===================
+
+1. Check boot logs:
+   $ adb logcat | grep FOXIS
+   $ adb logcat | grep SystemServer
+
+2. Verify SELinux is permissive:
+   $ adb shell getenforce
+   (should return "Permissive")
+
+3. Check kernel version:
+   $ adb shell uname -a
+   (should show Linux 4.9)
+
+4. Verify Zygote is running:
+   $ adb shell ps | grep zygote
+
+5. Test graphics/display:
+   $ adb shell getprop ro.opengles.version
+
+6. Check thermal monitoring:
+   $ adb shell cat /sys/class/thermal/thermal_zone0/temp
+
+7. Enable kernel debug messages:
+   $ adb shell echo "8 8 1 7" > /proc/sys/kernel/printk
+
+TROUBLESHOOTING
+===============
+
+Issue: Build fails with "missing zygote binary"
+Solution: Ensure correct AOSP branch (android-9.0.0_r50)
+
+Issue: Kernel compilation fails with "CONFIG_ARCH_MSM8953 not found"
+Solution: Use correct msm-4.9 CAF kernel source
+
+Issue: Device stuck at bootloader after flash
+Solution:
+  $ fastboot erase userdata
+  $ fastboot format userdata
+  $ fastboot reboot-bootloader
+
+Issue: SELinux not permissive after boot
+Solution: Check init.rc - setenforce 0 must run in init.rc
+
+Issue: Framebuffer console not showing (panic output invisible)
+Solution: Verify CONFIG_FRAMEBUFFER_CONSOLE=y in defconfig
+
+Issue: Zygote crashes immediately
+Solution:
+  $ adb logcat | grep zygote
+  $ Check if /system/lib64/libart.so exists
+
+OPTIMIZATION FLAGS
+==================
+
+For faster compilation:
+  $ export USE_CCACHE=1
+  $ export CCACHE_DIR=~/.ccache
+  $ prebuilts/misc/linux-x86/ccache/ccache -M 50G
+
+For minimal system.img:
+  - Remove unnecessary apps from device.mk
+  - Use PRODUCT_PACKAGES_EXCLUDE
+
+For faster boottime:
+  - Reduce dex2oat threads in device.mk
+  - Disable unnecessary SELinux domain transitions
+  - Minimize ramdisk size
+
+SECURITY NOTES
+==============
+
+⚠️  WARNING: FOXIS OS with permissive SELinux is NOT suitable for production use!
+
+For deployment:
+1. Enable SELinux enforcing mode (set SECURITY_SELINUX_BOOTPARAM_VALUE=1)
+2. Re-enable dm-verity (CONFIG_DM_VERITY=y)
+3. Enable FBE encryption (CONFIG_FS_ENCRYPTION=y)
+4. Test thoroughly before distribution
+
+LICENSING
+=========
+
+FOXIS OS is licensed under GPLv3. You must:
+1. Distribute source code with your ROM
+2. Include LICENSE file with full GPLv3 text
+3. Provide build instructions for reproducibility
+
+Example license notice:
+─────────────────────
+FOXIS OS is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License.
+
+See LICENSE file for full text.
+─────────────────────
+
+GITHUB REPOSITORY STRUCTURE
+============================
+
+Recommended for open-source distribution:
+
+  foxis-os/
+  ├── README.md
+  ├── LICENSE (GPLv3 full text)
+  ├── CHANGELOG.md
+  ├── device/samsung/a20s/
+  │   ├── device.mk
+  │   ├── AndroidProducts.mk
+  │   ├── init.rc
+  │   ├── recovery.fstab
+  │   ├── sepolicy/
+  │   └── patches/
+  │       └── kernel-panic.patch
+  ├── kernel/
+  │   └── msm-4.9_foxis_defconfig
+  ├── build/
+  │   ├── build.sh
+  │   └── flash.sh
+  └── docs/
+      ├── BUILDING.md
+      └── FLASHING.md
+
+CONTACT & COMMUNITY
+===================
+
+- GitHub: https://github.com/GeorgSGH/foxis-os
+- Habr: https://habr.com/
+- XDA Forums: https://forum.xda-developers.com/
+
+Questions about Qualcomm/MSM8953: @Qualcomm
+Questions about Android: @AOSP Google Groups
+
+═══════════════════════════════════════════════════════════════════════════════
+EOF

@@ -1,0 +1,318 @@
+#!/bin/bash
+#
+# scripts/flash.sh
+# FOXIS OS Device Flashing Script
+# Flashes compiled ROM to Samsung Galaxy A20s via fastboot
+#
+
+set -e
+
+# =====================================================================
+# CONFIGURATION
+# =====================================================================
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+DEVICE="a20s"
+BUILD_TYPE="${1:-userdebug}"
+OUT_DIR="$REPO_ROOT/out/$DEVICE-${BUILD_TYPE}"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+# =====================================================================
+# FUNCTIONS
+# =====================================================================
+
+log() {
+	echo -e "${BLUE}[FLASH]${NC} $1"
+}
+
+log_success() {
+	echo -e "${GREEN}✓${NC} $1"
+}
+
+log_error() {
+	echo -e "${RED}✗${NC} $1"
+}
+
+log_warn() {
+	echo -e "${YELLOW}⚠${NC} $1"
+}
+
+check_prerequisites() {
+	log "Checking prerequisites..."
+	
+	# Check for fastboot
+	if ! command -v fastboot &> /dev/null; then
+		log_error "fastboot not found. Install Android SDK Platform Tools."
+		exit 1
+	fi
+	
+	# Check for adb
+	if ! command -v adb &> /dev/null; then
+		log_error "adb not found. Install Android SDK Platform Tools."
+		exit 1
+	fi
+	
+	# Check build artifacts
+	if [ ! -d "$OUT_DIR" ]; then
+		log_error "Build artifacts not found in $OUT_DIR"
+		log "Run ./scripts/build.sh first"
+		exit 1
+	fi
+	
+	if [ ! -f "$OUT_DIR/system.img" ] || [ ! -f "$OUT_DIR/boot.img" ]; then
+		log_error "Missing system.img or boot.img in $OUT_DIR"
+		exit 1
+	fi
+	
+	log_success "Prerequisites met"
+}
+
+check_device() {
+	log "Checking for connected device..."
+	
+	# Check ADB devices
+	local adb_devices=$(adb devices | wc -l)
+	if [ "$adb_devices" -le 1 ]; then
+		log_warn "No devices detected via ADB"
+		log "Enable USB debugging on device and try again:"
+		log "  Settings → About Phone → Build Number (tap 7x)"
+		log "  Settings → Developer Options → USB Debugging (enable)"
+		return 1
+	fi
+	
+	# Get device info
+	local device_model=$(adb shell getprop ro.build.product 2>/dev/null || echo "unknown")
+	local device_version=$(adb shell getprop ro.build.version.release 2>/dev/null || echo "unknown")
+	
+	log_success "Device connected: $device_model (Android $device_version)"
+	
+	# Check if a20s
+	if [[ "$device_model" != *"a20s"* ]] && [[ "$device_model" != *"A207"* ]]; then
+		log_warn "Connected device does not appear to be Galaxy A20s"
+		read -p "Continue anyway? (y/N) " -n 1 -r
+		echo
+		if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+			return 1
+		fi
+	fi
+	
+	return 0
+}
+
+reboot_to_bootloader() {
+	log "Rebooting to bootloader..."
+	
+	adb reboot bootloader
+	
+	# Wait for bootloader
+	sleep 5
+	local tries=0
+	while ! fastboot devices | grep -q "."; do
+		if [ $tries -gt 20 ]; then
+			log_error "Device not detected in bootloader mode"
+			return 1
+		fi
+		sleep 2
+		tries=$((tries + 1))
+	done
+	
+	log_success "Device in bootloader mode"
+	return 0
+}
+
+verify_bootloader() {
+	log "Verifying bootloader state..."
+	
+	local unlocked=$(fastboot getvar unlocked 2>&1 | grep -i "unlocked" || echo "locked")
+	
+	if [[ $unlocked == *"no"* ]]; then
+		log_error "Bootloader is LOCKED. Cannot flash."
+		log "Instructions to unlock (varies by carrier):"
+		log "  1. Settings → About Phone → Build Number (tap 7x)"
+		log "  2. Settings → Developer Options → OEM Unlock"
+		log "  3. adb reboot bootloader"
+		log "  4. fastboot flashing unlock"
+		return 1
+	fi
+	
+	log_success "Bootloader unlocked"
+	return 0
+}
+
+flash_images() {
+	log "════════════════════════════════════════════════════════════"
+	log "FLASHING FOXIS OS TO SAMSUNG GALAXY A20S"
+	log "════════════════════════════════════════════════════════════"
+	log ""
+	log_warn "THIS WILL ERASE ALL DATA ON YOUR DEVICE!"
+	log "Make sure you have backups!"
+	log ""
+	
+	read -p "Type 'yes' to continue: " -r
+	if [[ $REPLY != "yes" ]]; then
+		log "Flashing cancelled"
+		return 1
+	fi
+	
+	log ""
+	
+	# Flash system image
+	log "Flashing /system partition..."
+	if fastboot flash system "$OUT_DIR/system.img"; then
+		log_success "/system flashed"
+	else
+		log_error "Failed to flash /system"
+		return 1
+	fi
+	
+	# Flash boot image
+	log "Flashing /boot partition..."
+	if fastboot flash boot "$OUT_DIR/boot.img"; then
+		log_success "/boot flashed"
+	else
+		log_error "Failed to flash /boot"
+		return 1
+	fi
+	
+	# Erase userdata if exists
+	log "Erasing /data partition..."
+	fastboot erase userdata || true
+	fastboot format userdata || true
+	
+	# Erase cache
+	log "Erasing /cache partition..."
+	fastboot erase cache || true
+	
+	log_success "All images flashed successfully"
+	return 0
+}
+
+reboot_device() {
+	log "Rebooting device..."
+	
+	fastboot reboot
+	
+	# Wait for boot
+	sleep 10
+	
+	local tries=0
+	while ! adb devices | grep -q "device$"; do
+		if [ $tries -gt 30 ]; then
+			log_warn "Device not responding (this is normal for first boot)"
+			break
+		fi
+		sleep 2
+		tries=$((tries + 1))
+	done
+	
+	log_success "Device rebooting"
+}
+
+verify_flash() {
+	log "Verifying flashed system..."
+	
+	sleep 15
+	
+	# Check if device is online
+	if adb devices | grep -q "device$"; then
+		log_success "Device online after flash"
+		
+		# Get system info
+		local model=$(adb shell getprop ro.build.product 2>/dev/null || echo "unknown")
+		local version=$(adb shell getprop ro.build.version.release 2>/dev/null || echo "unknown")
+		local fingerprint=$(adb shell getprop ro.build.fingerprint 2>/dev/null || echo "unknown")
+		
+		log "Device info:"
+		log "  Model: $model"
+		log "  Version: Android $version"
+		log "  Fingerprint: $fingerprint"
+		
+		# Check SELinux
+		local selinux=$(adb shell getenforce 2>/dev/null || echo "unknown")
+		log "  SELinux: $selinux"
+		
+		return 0
+	else
+		log_warn "Device still booting (first boot takes 2-5 minutes)"
+		return 0
+	fi
+}
+
+main() {
+	clear
+	
+	cat << 'EOF'
+╔════════════════════════════════════════════════════════════════╗
+║                                                                ║
+║              FOXIS OS Flashing Script                          ║
+║              Samsung Galaxy A20s (SM-A207F)                    ║
+║                                                                ║
+║              Licensed under GPLv3                              ║
+║                                                                ║
+╚════════════════════════════════════════════════════════════════╝
+EOF
+
+	log "FOXIS OS Flash Procedure"
+	log "Build type: $BUILD_TYPE"
+	log ""
+	
+	# Pre-flight checks
+	check_prerequisites || exit 1
+	check_device || exit 1
+	
+	log ""
+	log_warn "IMPORTANT REMINDERS:"
+	log "  1. Unlock bootloader on device BEFORE continuing"
+	log "  2. Enable USB debugging in Developer Options"
+	log "  3. Backup all important data"
+	log "  4. Don't disconnect device during flashing"
+	log ""
+	
+	read -p "Ready to proceed? (y/N) " -n 1 -r
+	echo
+	if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+		log "Flashing cancelled"
+		exit 0
+	fi
+	
+	log ""
+	
+	# Flash procedure
+	reboot_to_bootloader || exit 1
+	verify_bootloader || exit 1
+	flash_images || exit 1
+	reboot_device || exit 1
+	
+	log ""
+	log_success "════════════════════════════════════════════════════════════"
+	log_success "FOXIS OS flashing complete!"
+	log_success "════════════════════════════════════════════════════════════"
+	log ""
+	log "Device will complete first boot in 2-5 minutes"
+	log "Wait for device to fully boot before using"
+	log ""
+	log "To monitor boot:"
+	log "  adb logcat"
+	log ""
+	log "Enjoy FOXIS OS!"
+	
+	# Optional verification
+	read -p "Verify flash after boot completes? (y/N) " -n 1 -r
+	echo
+	if [[ $REPLY =~ ^[Yy]$ ]]; then
+		log "Waiting for device to fully boot (60 seconds)..."
+		sleep 60
+		verify_flash
+	fi
+}
+
+# Run main
+main "$@"

@@ -1,0 +1,141 @@
+/*
+ * kernel/panic.c
+ * FOXIS OS - Custom Kernel Panic Handler
+ * Displays ASCII art penguin at psychologist's office
+ * Patch for Linux kernel msm-4.9
+ */
+
+#include <linux/kernel.h>
+#include <linux/printk.h>
+#include <linux/console.h>
+#include <linux/fbcon.h>
+
+/*
+ * foxis_panic_draw_penguin()
+ * Renders ASCII art to framebuffer console during panic
+ */
+static void foxis_panic_draw_penguin(void)
+{
+	const char *penguin_ascii[] = {
+		"",
+		"                    ═══════════════════════════════════",
+		"                    │  LINUX THERAPY SESSION          │",
+		"                    ═══════════════════════════════════",
+		"",
+		"                              ╱╲╱╲",
+		"                            ╱╱  ╲╲  ╲",
+		"                           ╱╱    ╲╲   ╲",
+		"                          ║        ║    ║",
+		"                         ▐█▌ Linux ▐█▌  ║",
+		"                          ║        ║    ║",
+		"                           ╲╲    ╱╱   ╱",
+		"                            ╲╲__╱╱__╱",
+		"                              ╲╱╲╱",
+		"",
+		"        ╔═════════════════════════════════════════════╗",
+		"        ║  Penguin: \"I panicked, doc. I don't know   ║",
+		"        ║           why I'm even here...\"            ║",
+		"        ║                                             ║",
+		"        ║  Psychologist: \"Let's talk about your       ║",
+		"        ║               stack trace.\"                ║",
+		"        ╚═════════════════════════════════════════════╝",
+		"",
+		"        ███████████████████████████████████████████████",
+		"        ███                                           ███",
+		"        ███        LINUX, DON'T PANIC!               ███",
+		"        ███                                           ███",
+		"        ███████████████████████████████████████████████",
+		"",
+	};
+
+	int i;
+	for (i = 0; i < ARRAY_SIZE(penguin_ascii); i++) {
+		pr_emerg("%s\n", penguin_ascii[i]);
+	}
+}
+
+/*
+ * foxis_panic_cpu_halted()
+ * Halt CPU spin loop during panic (with artistic message)
+ */
+static void foxis_panic_cpu_halted(void)
+{
+	pr_emerg("\n");
+	pr_emerg("███████ KERNEL PANIC - CPU HALTED ███████\n");
+	pr_emerg("The system will freeze in 3 seconds...\n");
+	pr_emerg("Better luck next reboot, comrade.\n");
+	pr_emerg("\n");
+
+	/* Spin forever (CPU will be halted by watchdog) */
+	while (1) {
+		cpu_relax();
+	}
+}
+
+/*
+ * FOXIS Panic Handler Override
+ * This replaces the default panic() behavior in kernel/panic.c
+ *
+ * Apply as a patch to kernel/panic.c panic_body() or end_panic_handler()
+ */
+
+/* Patch block - insert this into kernel/panic.c at the end of panic() function, before final cpu_relax() loop */
+
+static void foxis_custom_panic_handler(void)
+{
+	pr_emerg("\n");
+	pr_emerg("╔════════════════════════════════════════════════╗\n");
+	pr_emerg("║                                                ║\n");
+	pr_emerg("║          ⚠️  LINUX KERNEL PANIC  ⚠️             ║\n");
+	pr_emerg("║                                                ║\n");
+	pr_emerg("╚════════════════════════════════════════════════╝\n");
+	pr_emerg("\n");
+
+	/* Draw the penguin ASCII art */
+	foxis_panic_draw_penguin();
+
+	pr_emerg("\n");
+	pr_emerg("System information:\n");
+	pr_emerg("  Architecture: ARM64 (Snapdragon 450 - msm8953)\n");
+	pr_emerg("  Device: Samsung Galaxy A20s (SM-A207F)\n");
+	pr_emerg("  ROM: FOXIS OS (GPLv3)\n");
+	pr_emerg("  SELinux: PERMISSIVE\n");
+	pr_emerg("\n");
+	pr_emerg("═══════════════════════════════════════════════════\n");
+	pr_emerg("Dumping stack trace and halting...\n");
+	pr_emerg("═══════════════════════════════════════════════════\n");
+	pr_emerg("\n");
+
+	/* Halt CPU with artistic message */
+	foxis_panic_cpu_halted();
+}
+
+/*
+ * =====================================================================
+ * KERNEL PATCH INSTRUCTIONS:
+ * =====================================================================
+ *
+ * To apply this to your kernel, apply the following diff to kernel/panic.c:
+ *
+ * --- a/kernel/panic.c
+ * +++ b/kernel/panic.c
+ * @@ -XXX,6 +XXX,48 @@ void panic(const char *fmt, ...)
+ *  		end_panic_handler();
+ *  	}
+ *
+ * +	/* FOXIS OS Custom Panic Handler */
+ * +	foxis_custom_panic_handler();
+ * +
+ *  	while (1) {
+ *  		cpu_relax();
+ *  	}
+ *  }
+ *
+ * Alternatively, you can use this entire file as kernel/panic.c replacement,
+ * but it's recommended to patch the existing kernel code to preserve
+ * all other panic handling logic.
+ *
+ * Compile with: CONFIG_PRINTK=y, CONFIG_PANIC_ON_OOPS=y, CONFIG_PANIC_TIMEOUT=5
+ *
+ * =====================================================================
+ */
